@@ -1,0 +1,36 @@
+[package]
+name = "breve"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Blazingly fast native macOS screen recorder that exports straight to optimized GIF"
+license = "MIT"
+
+[[bin]]
+name = "breve"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3", features = ["termination"] }
+gif = { version = "0.13", default-features = false, features = ["std", "raii_no_panic"] }
+libc = "0.2"
+
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = { version = "0.3", features = ["objc2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSAttributedString", "NSDictionary", "NSGeometry", "NSObject", "NSString", "NSValue", "NSDate", "NSRunLoop", "NSNotification"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSView", "NSResponder", "NSEvent", "NSScreen", "NSColor", "NSFont", "NSStringDrawing", "NSGraphicsContext", "NSGraphics", "NSAttributedString", "NSCursor", "NSAlert", "NSRunningApplication", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFBase", "CFArray", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGContext", "CGDirectDisplay", "CGWindow", "CGGeometry", "CGColorSpace", "CGImage", "CGError"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "CMTime", "CMFormatDescription", "CMBlockBuffer", "objc2-core-video"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVBase", "CVReturn", "CVPixelFormatDescription"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCStream", "SCShareableContent", "SCError", "SCScreenshotManager", "block2", "dispatch2", "libc", "objc2-core-media", "objc2-core-graphics", "objc2-core-foundation"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
