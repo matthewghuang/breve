@@ -269,20 +269,21 @@ impl<W: Write> GifRecorder<W> {
             }
         }
 
-        let mut frame: Frame<'static> = Frame::default();
-        frame.left = min_x as u16;
-        frame.top = min_y as u16;
-        frame.width = bw as u16;
-        frame.height = bh as u16;
-        frame.buffer = Cow::Owned(indices);
-        frame.palette = Some(self.palette_gif.clone());
-        frame.dispose = DisposalMethod::Keep;
-        frame.transparent = if first_frame {
-            None
-        } else {
-            Some(TRANSPARENT_INDEX)
+        let mut frame: Frame<'static> = Frame {
+            left: min_x as u16,
+            top: min_y as u16,
+            width: bw as u16,
+            height: bh as u16,
+            buffer: Cow::Owned(indices),
+            palette: Some(self.palette_gif.clone()),
+            dispose: DisposalMethod::Keep,
+            transparent: if first_frame {
+                None
+            } else {
+                Some(TRANSPARENT_INDEX)
+            },
+            ..Frame::default()
         };
-        frame.interlaced = false;
         frame.make_lzw_pre_encoded();
 
         // Write the previous frame now that this frame's timestamp gives its
@@ -322,7 +323,7 @@ impl<W: Write> GifRecorder<W> {
     pub fn finish(mut self) -> Result<(W, EncodeStats)> {
         let started = Instant::now();
         let Some(mut pending) = self.pending.take() else {
-            bail!("no frames were captured");
+            bail!("no frames were captured (is the screen locked or the captured content hidden?)");
         };
         let nominal_cs = ((100.0 / f64::from(self.cfg.fps)).round() as u32)
             .clamp(MIN_DELAY_CS, MAX_DELAY_CS) as u16;

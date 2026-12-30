@@ -162,7 +162,7 @@ fn encodes_moving_square_with_delta_frames() {
     }
 
     // Decoded composites match the source at every frame.
-    for (i, (src, composed)) in frames_rgb.iter().zip(decoded.canvas_rgb.iter()).enumerate() {
+    for (i, composed) in decoded.canvas_rgb.iter().enumerate() {
         assert_close(pixel(composed, w, 2, 2), bg, 6, &format!("frame {i} background"));
         assert_close(pixel(composed, w, 90 + 4, 40 + i * 2 + 4), blue, 6, &format!("frame {i} blue"));
         assert_close(pixel(composed, w, 8 + i * 4 + 4, 10 + 4), red, 6, &format!("frame {i} red"));
@@ -244,7 +244,7 @@ fn gradient_frames_keep_low_error_with_dithering() {
             for x in 0..w {
                 let r = x * 255 / (w - 1);
                 let g = y * 255 / (h - 1);
-                let b = ((x + y + f * 20) % 256) as usize;
+                let b = (x + y + f * 20) % 256;
                 frame.push(r as u8);
                 frame.push(g as u8);
                 frame.push(b as u8);

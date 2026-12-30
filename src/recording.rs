@@ -144,7 +144,6 @@ impl RecordingSession {
             .spawn(move || run_encoder(rx, file, gif_cfg))
             .context("spawning encoder thread")?;
 
-        let started_at = Instant::now();
         let capture = match CaptureSession::start(spec, tx) {
             Ok(c) => c,
             Err(err) => {
@@ -155,6 +154,7 @@ impl RecordingSession {
                 return Err(err);
             }
         };
+        let started_at = Instant::now();
 
         Ok(Self {
             capture: Some(capture),
@@ -220,10 +220,8 @@ impl RecordingSession {
 
         let mut warning = None;
         if let Some(mut capture) = self.capture.take() {
-            if let Some(err) = capture.error() {
-                warning = Some(err);
-            }
             capture.stop();
+            warning = capture.error();
         }
 
         let handle = self.encoder.take().expect("encoder thread present");

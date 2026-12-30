@@ -15,11 +15,11 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
+use objc2::{define_class, msg_send, sel, AnyThread, ClassType, DefinedClass};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGError,
-    CGGetActiveDisplayList, CGMainDisplayID,
+    CGGetOnlineDisplayList, CGMainDisplayID,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
@@ -74,12 +74,15 @@ pub struct FrameMsg {
     pub timestamp: f64,
 }
 
-/// Enumerate active displays without requiring Screen Recording permission.
+/// Enumerate online displays without requiring Screen Recording permission.
+///
+/// Online displays are listed even while the display is asleep or the session
+/// is locked; capture itself still requires an awake, unlocked display.
 pub fn list_displays() -> Vec<DisplayInfo> {
     let mut ids = [0 as CGDirectDisplayID; 32];
     let mut count: u32 = 0;
     let err = unsafe {
-        CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count)
+        CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count)
     };
     if err != CGError(0) {
         return Vec::new();
@@ -106,6 +109,36 @@ pub fn list_displays() -> Vec<DisplayInfo> {
         .collect()
 }
 
+/// Convert tightly packed BGRA rows (with optional row padding) to RGB8.
+///
+/// # Safety
+/// `src` must be valid for reads of `height * bytes_per_row` bytes, with
+/// `bytes_per_row >= width * 4`. `dst` must have at least `width * height * 3` bytes.
+unsafe fn bgra_to_rgb(
+    src: *const u8,
+    bytes_per_row: usize,
+    width: usize,
+    height: usize,
+    dst: &mut [u8],
+) {
+    debug_assert!(bytes_per_row >= width * 4);
+    debug_assert!(dst.len() >= width * height * 3);
+    let dst_start = dst.as_mut_ptr();
+    for y in 0..height {
+        let src_row = unsafe { src.add(y * bytes_per_row) };
+        let dst_row = unsafe { dst_start.add(y * width * 3) };
+        for x in 0..width {
+            let p = unsafe { src_row.add(x * 4) };
+            let d = unsafe { dst_row.add(x * 3) };
+            unsafe {
+                *d = *p.add(2);
+                *d.add(1) = *p.add(1);
+                *d.add(2) = *p.add(0);
+            }
+        }
+    }
+}
+
 fn ns_error_message(error: &NSError) -> String {
     let desc = error.localizedDescription();
     desc.to_string()
@@ -117,6 +150,18 @@ struct SendPtr<T>(*mut T);
 unsafe impl<T> Send for SendPtr<T> {}
 
 fn get_shareable_content(own_process_only: bool) -> Result<Retained<SCShareableContent>> {
+    if own_process_only {
+        // macOS 14.4+ exposes the current process's windows without TCC consent.
+        let responds: bool = unsafe {
+            msg_send![
+                SCShareableContent::class(),
+                respondsToSelector: sel!(getCurrentProcessShareableContentWithCompletionHandler:)
+            ]
+        };
+        if !responds {
+            bail!("own-process capture requires macOS 14.4 or newer");
+        }
+    }
     let (tx, rx) = mpsc::channel::<Result<SendPtr<SCShareableContent>, String>>();
     let block: RcBlock<dyn Fn(*mut SCShareableContent, *mut NSError)> =
         RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -308,20 +353,7 @@ impl CaptureOutput {
         // BGRA -> RGB8 copy. The source is tightly packed in x; rows may have
         // padding, which `bytes_per_row` accounts for.
         let mut rgb = vec![0u8; width * height * 3];
-        unsafe {
-            let dst_start = rgb.as_mut_ptr();
-            for y in 0..height {
-                let src_row = base.add(y * bytes_per_row);
-                let dst_row = dst_start.add(y * width * 3);
-                for x in 0..width {
-                    let p = src_row.add(x * 4);
-                    let d = dst_row.add(x * 3);
-                    *d = *p.add(2);
-                    *d.add(1) = *p.add(1);
-                    *d.add(2) = *p.add(0);
-                }
-            }
-        }
+        unsafe { bgra_to_rgb(base, bytes_per_row, width, height, &mut rgb) };
 
         // Timestamp: prefer the display timestamp from the sample buffer; if
         // it is invalid, advance by one nominal frame interval.
@@ -329,13 +361,17 @@ impl CaptureOutput {
         let pts_value = pts.value;
         let pts_timescale = pts.timescale;
         let pts_valid = pts_timescale > 0 && pts_value >= 0;
-        let ts = if pts_valid {
-            pts_value as f64 / f64::from(pts_timescale)
-        } else {
+        let ts = {
             let mut last = ivars.last_ts.lock().unwrap_or_else(|p| p.into_inner());
-            let next = *last + 1.0 / ivars.fps.max(1.0);
-            *last = next;
-            next
+            if pts_valid {
+                let t = pts_value as f64 / f64::from(pts_timescale);
+                *last = t;
+                t
+            } else {
+                let next = *last + 1.0 / ivars.fps.max(1.0);
+                *last = next;
+                next
+            }
         };
         ivars.frames.fetch_add(1, Ordering::Relaxed);
         let sender = ivars
@@ -584,5 +620,38 @@ impl CaptureSession {
 impl Drop for CaptureSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra_to_rgb_handles_row_padding() {
+        let width = 3usize;
+        let height = 2usize;
+        let bytes_per_row = 16usize; // 12 bytes of pixels + 4 bytes padding
+        let mut src = vec![0xEEu8; bytes_per_row * height];
+        let pixels: [[u8; 4]; 6] = [
+            [10, 20, 30, 255],   // B,G,R,A -> RGB(30,20,10)
+            [1, 2, 3, 255],      // RGB(3,2,1)
+            [200, 100, 50, 255], // RGB(50,100,200)
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [11, 22, 33, 255],   // RGB(33,22,11)
+        ];
+        for (i, px) in pixels.iter().enumerate() {
+            let row = i / width;
+            let col = i % width;
+            let off = row * bytes_per_row + col * 4;
+            src[off..off + 4].copy_from_slice(px);
+        }
+        let mut dst = vec![0u8; width * height * 3];
+        unsafe { bgra_to_rgb(src.as_ptr(), bytes_per_row, width, height, &mut dst) };
+        let expected = [
+            30, 20, 10, 3, 2, 1, 50, 100, 200, 0, 0, 0, 255, 255, 255, 33, 22, 11,
+        ];
+        assert_eq!(dst, expected);
     }
 }

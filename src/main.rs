@@ -1,4 +1,4 @@
-use std::io::Write as _;
+use std::io::{IsTerminal, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,7 @@ use breve::geometry::{
 use breve::recording::{
     build_capture_spec, resolve_output_path, RecordConfig, RecordingSession, RecordingSummary,
 };
+use breve::ui::{run_interactive, InteractiveOptions, InteractiveOutcome};
 
 /// Breve — record a screen or screen region straight to an optimized GIF.
 #[derive(Parser, Debug)]
@@ -61,7 +62,7 @@ struct RecordArgs {
     #[arg(long = "no-dither", default_value_t = false)]
     no_dither: bool,
 
-    /// Stop recording after this many seconds (interactive mode waits for Stop)
+    /// Stop recording after this many seconds (default: until stopped)
     #[arg(long = "duration", value_name = "SECONDS")]
     duration: Option<f64>,
 }
@@ -72,7 +73,7 @@ enum Command {
     Displays,
     /// Record built-in animated content via ScreenCaptureKit and encode it
     Selftest {
-        /// Output GIF path
+        /// Output GIF path (defaults to ./breve-selftest.gif)
         #[arg(short = 'o', long = "output", value_name = "PATH")]
         output: Option<PathBuf>,
         /// Number of seconds to capture
@@ -135,7 +136,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some(Command::Selftest { output, duration }) => {
-            run_selftest(output, duration, &cli.record, &interrupt)
+            run_selftest(output, duration, Arc::clone(&interrupt))
         }
         None => run_record(cli.record, &interrupt),
     };
@@ -152,7 +153,7 @@ fn main() -> ExitCode {
 fn print_displays() {
     let displays = list_displays();
     if displays.is_empty() {
-        eprintln!("breve: no active displays found");
+        eprintln!("breve: no displays found");
         return;
     }
     println!(
@@ -220,10 +221,33 @@ fn selection_for_args(args: &RecordArgs, display: &DisplayInfo) -> Result<Select
     }
 }
 
-fn run_record(args: RecordArgs, interrupt: &AtomicBool) -> Result<()> {
+fn run_record(args: RecordArgs, interrupt: &Arc<AtomicBool>) -> Result<()> {
     let config = args.config()?;
+
     if args.region.is_none() && args.display.is_none() {
-        bail!("interactive mode is not wired up yet");
+        let options = InteractiveOptions {
+            record: config,
+            output: args.output.clone(),
+            duration: args.duration(),
+        };
+        match run_interactive(options, Arc::clone(interrupt))? {
+            InteractiveOutcome::Canceled => {
+                eprintln!("breve: selection canceled");
+                return Ok(());
+            }
+            InteractiveOutcome::Recorded(summary) => {
+                print_summary(&summary);
+                // When launched from Finder there is no terminal output; show
+                // the result in Finder instead.
+                if !std::io::stdout().is_terminal() {
+                    let _ = std::process::Command::new("open")
+                        .arg("-R")
+                        .arg(&summary.path)
+                        .spawn();
+                }
+                return Ok(());
+            }
+        }
     }
 
     let display = find_display(args.display)?;
@@ -241,7 +265,7 @@ fn run_record(args: RecordArgs, interrupt: &AtomicBool) -> Result<()> {
         session.final_path().display()
     );
     println!("Press Ctrl-C to stop.");
-    let summary = wait_and_finish(session, duration, interrupt)?;
+    let summary = wait_and_finish(session, duration, interrupt.as_ref())?;
     print_summary(&summary);
     Ok(())
 }
@@ -314,9 +338,10 @@ fn print_summary(summary: &RecordingSummary) {
 fn run_selftest(
     output: Option<PathBuf>,
     duration: f64,
-    args: &RecordArgs,
-    interrupt: &AtomicBool,
+    interrupt: Arc<AtomicBool>,
 ) -> Result<()> {
-    let _ = (output, duration, args, interrupt);
-    bail!("selftest is not wired up yet");
+    let summary = breve::selftest::run(output, duration, interrupt)?;
+    print_summary(&summary);
+    println!("Selftest passed.");
+    Ok(())
 }

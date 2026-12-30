@@ -16,7 +16,7 @@ fn make_base() -> Vec<u8> {
     let mut frame = vec![0u8; W * H * 3];
     // Background: subtle vertical gradient.
     for y in 0..H {
-        let v = (28 + (y * 12 / H) as u8) as u8;
+        let v = 28 + (y * 12 / H) as u8;
         for x in 0..W {
             let o = (y * W + x) * 3;
             frame[o] = v;
@@ -82,7 +82,49 @@ fn fill_rect(frame: &mut [u8], x0: usize, y0: usize, w: usize, h: usize, color: 
     }
 }
 
+fn run_video_bench() {
+    let frames = 90usize;
+    let fps = 30u32;
+    let mut recorder = GifRecorder::new(
+        Vec::new(),
+        GifConfig::new(W as u32, H as u32, fps, true).expect("valid config"),
+    )
+    .expect("recorder");
+    let mut frame = vec![0u8; W * H * 3];
+    let start = Instant::now();
+    for i in 0..frames {
+        for y in 0..H {
+            for x in 0..W {
+                let fx = x as f32;
+                let fy = y as f32;
+                let t = i as f32 * 0.3;
+                let r = (128.0 + 120.0 * ((fx * 0.03 + t).sin() * 0.5 + 0.5)) as u8;
+                let g = (128.0 + 120.0 * ((fy * 0.04 + t * 1.3).sin() * 0.5 + 0.5)) as u8;
+                let b = (128.0 + 120.0 * (((fx + fy) * 0.02 + t * 0.7).sin() * 0.5 + 0.5)) as u8;
+                let o = (y * W + x) * 3;
+                frame[o] = r;
+                frame[o + 1] = g;
+                frame[o + 2] = b;
+            }
+        }
+        recorder.push_frame(&frame, i as f64 / f64::from(fps)).expect("push");
+    }
+    let (bytes, stats) = recorder.finish().expect("finish");
+    let wall = start.elapsed();
+    println!("[full-frame changing content]");
+    println!("frames: {} input, {} emitted", stats.input_frames, stats.emitted_frames);
+    println!("palette builds: {}", stats.palette_builds);
+    println!("frame processing: {:?} total, {:?}/frame", stats.processing_time, stats.average_frame_time());
+    println!("finalize: {:?}", stats.finalize_time);
+    println!("wall time: {:?} ({}x realtime for a {:.1}s clip)", wall, (frames as f64 / fps as f64) / wall.as_secs_f64(), frames as f64 / fps as f64);
+    println!("output size: {:.2} MB", bytes.len() as f64 / 1_048_576.0);
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("video") {
+        run_video_bench();
+        return;
+    }
     let frames = 300usize;
     let fps = 30u32;
     let base = make_base();
