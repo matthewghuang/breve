@@ -29,7 +29,7 @@ cargo run --release --example bench -- video # worst-case full-frame changes
 
 ## Install
 
-Requirements: macOS 13 or newer (Apple Silicon recommended), Rust 1.74+, and the Xcode Command Line Tools linker (`xcode-select --install`). No Swift toolchain is needed.
+Requirements: macOS 13 or newer (Apple Silicon recommended), Rust 1.85+, and the Xcode Command Line Tools linker (`xcode-select --install`). No Swift toolchain is needed.
 
 ```bash
 git clone https://github.com/matthewghuang/breve && cd breve

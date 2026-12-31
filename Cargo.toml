@@ -2,7 +2,7 @@
 name = "breve"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.74"
+rust-version = "1.85"
 description = "Blazingly fast native macOS screen recorder that exports straight to optimized GIF"
 license = "MIT"
 
