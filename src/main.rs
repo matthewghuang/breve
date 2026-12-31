@@ -65,6 +65,10 @@ struct RecordArgs {
     /// Stop recording after this many seconds (default: until stopped)
     #[arg(long = "duration", value_name = "SECONDS")]
     duration: Option<f64>,
+
+    /// Open the region picker once, record, and exit (default is the menu bar)
+    #[arg(long = "select", default_value_t = false)]
+    select: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -223,6 +227,9 @@ fn selection_for_args(args: &RecordArgs, display: &DisplayInfo) -> Result<Select
 
 fn run_record(args: RecordArgs, interrupt: &Arc<AtomicBool>) -> Result<()> {
     let config = args.config()?;
+    if args.select && (args.region.is_some() || args.display.is_some()) {
+        bail!("--select cannot be combined with --region or --display");
+    }
 
     if args.region.is_none() && args.display.is_none() {
         let options = InteractiveOptions {
@@ -230,6 +237,9 @@ fn run_record(args: RecordArgs, interrupt: &Arc<AtomicBool>) -> Result<()> {
             output: args.output.clone(),
             duration: args.duration(),
         };
+        if !args.select {
+            return run_menu_bar(options, Arc::clone(interrupt));
+        }
         match run_interactive(options, Arc::clone(interrupt))? {
             InteractiveOutcome::Canceled => {
                 eprintln!("breve: selection canceled");

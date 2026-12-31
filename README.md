@@ -2,8 +2,9 @@
 
 Native macOS screen recorder that turns a screen or region into an optimized GIF in real time.
 
-- **Rust only, no Electron, no Swift, no ffmpeg, no gifski.** One ~820 KB binary linked only against system frameworks.
+- **Rust only, no Electron, no Swift, no ffmpeg, no gifski.** One ~850 KB binary linked only against system frameworks.
 - **Apple Silicon native** (arm64), with a hardware-accelerated ScreenCaptureKit capture path.
+- **Menu bar app** like Kap: click the status icon for *Record Region…*, *Record Screen*, *Stop Recording*, *Open Last GIF*, *Show Last GIF in Finder*, and *Quit Breve*. The icon shows the elapsed time while recording.
 - **Streams straight to GIF.** Frames are quantized, delta-encoded, and LZW-compressed while you record; stopping is instant.
 - **Multi-display region picker** with pixel-accurate Retina output.
 
@@ -52,18 +53,36 @@ cargo install --path .
 
 ## Usage
 
-### Interactive (default)
+### Menu bar app (default)
 
-Run `breve` with no arguments (or open `Breve.app`):
+Run `breve` with no arguments, or open `Breve.app` from Finder/Spotlight. Breve lives in the menu bar (no Dock icon) and shows a record-circle icon. Click it to open the menu:
 
-1. Every display dims and shows a selection overlay.
-   - **Drag** to select a region. The badge shows the exact output pixel size.
-   - **Click** without dragging to capture the whole display.
-   - **Esc** cancels.
-2. Recording starts immediately. A small HUD appears in the top-right corner with the elapsed time.
-   - **Click the HUD** to stop. **Esc** also stops while Breve is the active app; **Ctrl-C** stops from a terminal.
-   - Focus returns to the app you were recording; Breve's own windows are excluded from the capture.
-3. The GIF is written to `~/Desktop/Breve YYYY-MM-DD at HH.MM.SS.gif`. When launched from Finder, the finished file is revealed in Finder. From a terminal, the path and timing stats are printed.
+- **Record Region…** — opens the selection overlay on every display.
+  - **Drag** to select a region. The badge shows the exact output pixel size.
+  - **Click** without dragging to capture the whole display.
+  - **Esc** cancels.
+- **Record Screen** — starts recording the main display immediately.
+- **Stop Recording** — appears and becomes enabled while recording. You can also click the HUD.
+- **Open Last GIF** / **Show Last GIF in Finder** — enabled after the first GIF is saved.
+- **About Breve** / **Quit Breve** (⌘Q).
+
+While recording:
+
+1. The menu bar icon switches to a filled record symbol plus the elapsed time (for example `0:12`).
+2. A HUD shows the elapsed time in the top-right corner; click it to stop. Focus returns to the app you were recording; Breve's own HUD and overlay are excluded from capture.
+3. When stopped, the GIF is written to `~/Desktop/Breve YYYY-MM-DD at HH.MM.SS.gif`, the menu bar icon returns to idle, and *Open Last GIF* is enabled. `Ctrl-C` or `SIGTERM` while recording still finalizes the GIF and quits cleanly.
+
+CLI flags such as `--fps`, `--max-width`, `--no-cursor`, `--no-dither`, `--duration`, and `-o` configure the menu bar app's recordings; they are useful when launching from a script or `Breve.app` via `open`.
+
+### One-shot region picker
+
+Use `--select` to show the region picker once, record, and exit (the pre-menu-bar flow):
+
+```bash
+breve --select
+```
+
+It runs the same capture and HUD flow as the menu bar, then prints the summary and exits. When launched without a TTY (for example from Finder), the finished file is revealed in Finder instead.
 
 ### Scripted recording
 
@@ -97,15 +116,16 @@ breve selftest
 | `--highlight-clicks` | off | Show click highlights (macOS 15+). |
 | `--no-dither` | off | Disable ordered dithering (smaller files, more banding). |
 | `--duration SECONDS` | none | Stop automatically after this long. |
+| `--select` | off | Show the one-shot region picker and exit after recording instead of starting the menu bar app. Cannot be combined with `--region` or `--display`. |
 
 ### Screen Recording permission
 
 macOS requires permission for the process that launches `breve`:
 
 - **Terminal/CLI:** System Settings → Privacy & Security → Screen Recording → enable your terminal app, then restart it.
-- **App bundle:** launch `dist/Breve.app` once and accept the prompt (or enable *Breve* in the same pane), then launch it again.
+- **App bundle:** launch `dist/Breve.app` once, click **Record Screen** or **Record Region…**, and accept the system prompt (or enable *Breve* in the same pane), then quit and reopen Breve.
 
-After granting access, the responsible app must be restarted. `breve selftest` and `breve displays` do not require Screen Recording permission.
+The menu bar icon appears before permission is granted; Breve asks for access only when you start a recording. After granting access, the responsible app must be restarted. `breve selftest` and `breve displays` do not require Screen Recording permission.
 
 ## How it works
 
@@ -138,7 +158,9 @@ Details that matter:
 ## Quality and limitations
 
 - GIF: 256 colors per frame (255 + transparency), up to 50 fps, ordered dithering on by default.
+- *Record Screen* captures the main display; use *Record Region…* and click another display to capture its whole screen.
 - Interactive region selection is limited to one display at a time; click to capture a full display.
+- Menu bar recording options use the CLI defaults (`30` fps, max width `800`, cursor visible, dithering). Pass flags to `breve` when launching from a terminal to change them.
 - No audio, webcam, or window-picker UI. Window capture exists in the capture layer and is exercised by `breve selftest`.
 - ScreenCaptureKit's public API begins at macOS 12.3; Breve targets macOS 13+. `breve selftest` requires macOS 14.4+ for the own-process capture API.
 
@@ -158,7 +180,7 @@ Layout:
 | `src/encode/` | Streaming GIF recorder (`mod.rs`) and adaptive median-cut quantizer (`quantize.rs`) |
 | `src/geometry.rs` | Cocoa/Quartz/display-local coordinate conversions and sizing math |
 | `src/recording.rs` | Session lifecycle, output paths, capture → encoder channel |
-| `src/ui.rs` | AppKit selection overlay, HUD, manual event pump |
+| `src/ui.rs` | AppKit menu bar item/menu, selection overlay, HUD, manual event pump |
 | `src/selftest.rs` | Animated demo window captured through ScreenCaptureKit |
 | `tests/gif_encode.rs` | Decodes generated GIFs and verifies composites, delays, delta frames |
 

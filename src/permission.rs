@@ -29,8 +29,8 @@ pub fn ensure_screen_recording_access() -> Result<()> {
 
     bail!(
         "Screen Recording permission is required.\n\
-         Open System Settings → Privacy & Security → Screen Recording, enable the app you \
-         launched breve from (Terminal/iTerm or Breve), then run breve again.\n\
+         Open System Settings → Privacy & Security → Screen Recording, enable Breve \
+         (or the terminal app you launched it from), then reopen Breve.\n\
          If you just granted permission, quit and reopen the app first."
     );
 }

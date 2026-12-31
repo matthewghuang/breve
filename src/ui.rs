@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::IsTerminal;
+use std::process::Command;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -14,13 +15,15 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyObject, NSObject, Sel};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAlert, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent,
-    NSEventMask, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext,
-    NSScreen, NSScreenSaverWindowLevel, NSStatusWindowLevel, NSStringDrawing, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAlert, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCellImagePosition,
+    NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSMenu, NSMenuItem, NSScreen,
+    NSScreenSaverWindowLevel, NSStatusBar, NSStatusBarButton, NSStatusItem, NSStatusWindowLevel,
+    NSStringDrawing, NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
@@ -31,7 +34,7 @@ use objc2_foundation::{
 use crate::capture::{list_displays, CaptureSpec};
 use crate::permission::ensure_screen_recording_access;
 use crate::geometry::{
-    full_display_selection, selection_from_cocoa_global, DisplayInfo, RectF,
+    full_display_selection, selection_from_cocoa_global, DisplayInfo, RectF, Selection,
 };
 use crate::recording::{
     build_capture_spec, resolve_output_path, RecordConfig, RecordingSession, RecordingSummary,
@@ -52,14 +55,36 @@ pub enum InteractiveOutcome {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
+enum AppMode {
+    /// Selection picker, record once, exit (`breve --select`).
+    OneShot,
+    /// Resident menu bar app (`breve` / Breve.app).
+    MenuBar,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
 enum Phase {
+    Idle,
     Selecting,
     Recording,
     Done,
 }
 
+struct MenuBarUi {
+    status_item: Retained<NSStatusItem>,
+    button: Retained<NSStatusBarButton>,
+    idle_image: Option<Retained<NSImage>>,
+    recording_image: Option<Retained<NSImage>>,
+    record_region_item: Retained<NSMenuItem>,
+    record_screen_item: Retained<NSMenuItem>,
+    stop_item: Retained<NSMenuItem>,
+    open_last_item: Retained<NSMenuItem>,
+    reveal_last_item: Retained<NSMenuItem>,
+}
+
 struct InteractiveControllerIvars {
     mtm: MainThreadMarker,
+    mode: AppMode,
     options: InteractiveOptions,
     interrupt: Arc<AtomicBool>,
     phase: Cell<Phase>,
@@ -68,6 +93,10 @@ struct InteractiveControllerIvars {
     hud_view: RefCell<Option<Retained<HudView>>>,
     session: RefCell<Option<RecordingSession>>,
     stop_flag: RefCell<Option<Arc<AtomicBool>>>,
+    last_summary: RefCell<Option<RecordingSummary>>,
+    menu_bar: RefCell<Option<MenuBarUi>>,
+    last_status_title: RefCell<String>,
+    quit_after_recording: Cell<bool>,
     error: RefCell<Option<String>>,
     canceled: Cell<bool>,
     monitor: RefCell<Option<Retained<AnyObject>>>,
@@ -81,11 +110,56 @@ define_class!(
     #[name = "BreveController"]
     #[ivars = InteractiveControllerIvars]
     struct Controller;
+
+    impl Controller {
+        #[unsafe(method(recordRegion:))]
+        fn menu_record_region(&self, _sender: Option<&AnyObject>) {
+            self.on_record_region();
+        }
+
+        #[unsafe(method(recordScreen:))]
+        fn menu_record_screen(&self, _sender: Option<&AnyObject>) {
+            self.on_record_screen();
+        }
+
+        #[unsafe(method(stopRecording:))]
+        fn menu_stop_recording(&self, _sender: Option<&AnyObject>) {
+            self.on_stop_recording();
+        }
+
+        #[unsafe(method(openLastGif:))]
+        fn menu_open_last_gif(&self, _sender: Option<&AnyObject>) {
+            self.on_open_last(false);
+        }
+
+        #[unsafe(method(revealLastGif:))]
+        fn menu_reveal_last_gif(&self, _sender: Option<&AnyObject>) {
+            self.on_open_last(true);
+        }
+
+        #[unsafe(method(aboutBreve:))]
+        fn menu_about(&self, _sender: Option<&AnyObject>) {
+            show_alert(
+                self.ivars().mtm,
+                &format!("Breve {}", env!("CARGO_PKG_VERSION")),
+                "Native screen recorder that exports straight to optimized GIF.\n\n\
+                 Record Region… opens the region picker. Click once to capture the whole display, \
+                 or drag to select a region. Esc cancels.\n\n\
+                 Choose Stop Recording or click the HUD to finish and save the GIF to your Desktop.",
+            );
+        }
+
+        #[unsafe(method(quitBreve:))]
+        fn menu_quit(&self, _sender: Option<&AnyObject>) {
+            self.request_quit();
+        }
+    }
 );
 
 impl Controller {
     fn new(
         mtm: MainThreadMarker,
+        mode: AppMode,
         options: InteractiveOptions,
         interrupt: Arc<AtomicBool>,
     ) -> Retained<Self> {
@@ -95,14 +169,19 @@ impl Controller {
         };
         let ivars = InteractiveControllerIvars {
             mtm,
+            mode,
             options,
             interrupt,
-            phase: Cell::new(Phase::Selecting),
+            phase: Cell::new(Phase::Idle),
             windows: RefCell::new(Vec::new()),
             hud_window: RefCell::new(None),
             hud_view: RefCell::new(None),
             session: RefCell::new(None),
             stop_flag: RefCell::new(None),
+            last_summary: RefCell::new(None),
+            menu_bar: RefCell::new(None),
+            last_status_title: RefCell::new(String::new()),
+            quit_after_recording: Cell::new(false),
             error: RefCell::new(None),
             canceled: Cell::new(false),
             monitor: RefCell::new(None),
@@ -113,8 +192,8 @@ impl Controller {
         unsafe { msg_send![super(this), init] }
     }
 
-    fn begin_selection(this: &Retained<Self>) -> Result<()> {
-        let mtm = this.ivars().mtm;
+    fn begin_selection(&self) -> Result<()> {
+        let mtm = self.ivars().mtm;
         let app = NSApplication::sharedApplication(mtm);
 
         let screens = NSScreen::screens(mtm).to_vec();
@@ -122,6 +201,13 @@ impl Controller {
             bail!("no screens available");
         }
         let displays = list_displays();
+
+        self.remove_monitor();
+        self.close_overlay_windows();
+        self.ivars().canceled.set(false);
+        self.ivars().phase.set(Phase::Selecting);
+        self.refresh_menu();
+        let this = self.retain();
 
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
@@ -213,8 +299,8 @@ impl Controller {
         self.ivars().canceled.get()
     }
 
-    fn take_session(&self) -> Option<RecordingSession> {
-        self.ivars().session.borrow_mut().take()
+    fn take_summary(&self) -> Option<RecordingSummary> {
+        self.ivars().last_summary.borrow_mut().take()
     }
 
     fn handle_escape(&self) {
@@ -225,7 +311,7 @@ impl Controller {
                     session.request_stop();
                 }
             }
-            Phase::Done => {}
+            Phase::Idle | Phase::Done => {}
         }
     }
 
@@ -235,18 +321,52 @@ impl Controller {
         }
         self.ivars().canceled.set(true);
         self.close_overlay_windows();
-        self.ivars().phase.set(Phase::Done);
+        // Monitor removal is deferred to `tick`/`cleanup`: Esc may be handled
+        // from inside the local key monitor callback.
+        match self.ivars().mode {
+            AppMode::OneShot => self.ivars().phase.set(Phase::Done),
+            AppMode::MenuBar => {
+                self.ivars().phase.set(Phase::Idle);
+                self.update_status_idle();
+                self.refresh_menu();
+            }
+        }
+    }
+
+    fn abort_session(&self) {
+        let session = self.ivars().session.borrow_mut().take();
+        drop(session);
+        self.ivars().stop_flag.borrow_mut().take();
     }
 
     fn fail(&self, message: String) {
-        let mut slot = self.ivars().error.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(message);
+        {
+            let mut slot = self.ivars().error.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(message);
+            }
         }
-        drop(slot);
+        self.remove_monitor();
         self.close_overlay_windows();
         self.close_hud();
-        self.ivars().phase.set(Phase::Done);
+        self.abort_session();
+        match self.ivars().mode {
+            AppMode::OneShot => self.ivars().phase.set(Phase::Done),
+            AppMode::MenuBar => {
+                let quitting = self.ivars().quit_after_recording.get();
+                self.ivars()
+                    .phase
+                    .set(if quitting { Phase::Done } else { Phase::Idle });
+                self.update_status_idle();
+                self.refresh_menu();
+            }
+        }
+    }
+
+    fn remove_monitor(&self) {
+        if let Some(monitor) = self.ivars().monitor.borrow_mut().take() {
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
     }
 
     fn close_overlay_windows(&self) {
@@ -266,6 +386,26 @@ impl Controller {
         self.ivars().hud_view.borrow_mut().take();
     }
 
+    fn start_recording(&self, display: DisplayInfo, selection: Selection) -> Result<()> {
+        let opts = self.ivars().options.clone();
+        let spec: CaptureSpec = build_capture_spec(&display, selection, &opts.record)?;
+        let output = resolve_output_path(opts.output.as_deref())?;
+        let session = RecordingSession::start(spec, opts.record.dither, output)?;
+
+        let stop_flag = session.stop_flag();
+        *self.ivars().stop_flag.borrow_mut() = Some(stop_flag);
+        *self.ivars().session.borrow_mut() = Some(session);
+        self.ivars().quit_after_recording.set(false);
+        self.ivars().phase.set(Phase::Recording);
+        self.show_hud(display.id)?;
+        self.update_status_recording(Duration::ZERO);
+        self.refresh_menu();
+
+        // Give focus back to the app the user was recording.
+        NSApplication::sharedApplication(self.ivars().mtm).deactivate();
+        Ok(())
+    }
+
     /// Called by a [`SelectionView`] when the user finishes a drag/click.
     fn selection_confirmed(
         this: &Retained<Self>,
@@ -273,8 +413,9 @@ impl Controller {
         cocoa_rect: Option<RectF>,
     ) -> Result<()> {
         if this.ivars().phase.get() != Phase::Selecting {
-            return Ok(());
+            return;
         }
+        this.remove_monitor();
         // Remove the overlay before capture starts. Breve's own windows are
         // excluded from capture too, so no overlay can leak into the GIF.
         this.close_overlay_windows();
@@ -285,48 +426,146 @@ impl Controller {
                     Some(sel) => sel,
                     None => {
                         this.fail("selection is empty".to_string());
-                        return Ok(());
+                        return;
                     }
                 }
             }
             None => full_display_selection(&display),
         };
+        if let Err(err) = this.start_recording(display, selection) {
+            this.fail(format!("{err:#}"));
+        }
+    }
 
-        let opts = this.ivars().options.clone();
-        let spec: CaptureSpec = match build_capture_spec(&display, selection, &opts.record) {
-            Ok(spec) => spec,
-            Err(err) => {
-                this.fail(format!("{err:#}"));
-                return Ok(());
-            }
-        };
-        let output = match resolve_output_path(opts.output.as_deref()) {
-            Ok(p) => p,
-            Err(err) => {
-                this.fail(format!("{err:#}"));
-                return Ok(());
-            }
-        };
-        let session = match RecordingSession::start(spec, opts.record.dither, output) {
-            Ok(s) => s,
-            Err(err) => {
-                this.fail(format!("{err:#}"));
-                return Ok(());
-            }
-        };
+    fn on_record_region(&self) {
+        if self.ivars().mode != AppMode::MenuBar || self.ivars().phase.get() != Phase::Idle {
+            return;
+        }
+        self.ivars().error.borrow_mut().take();
+        self.ivars().canceled.set(false);
+        if let Err(err) = ensure_screen_recording_access() {
+            self.fail(format!("{err:#}"));
+            return;
+        }
+        if let Err(err) = self.begin_selection() {
+            self.fail(format!("{err:#}"));
+        }
+    }
 
-        let stop_flag = session.stop_flag();
-        *this.ivars().stop_flag.borrow_mut() = Some(stop_flag);
-        *this.ivars().session.borrow_mut() = Some(session);
-        this.ivars().phase.set(Phase::Recording);
+    fn on_record_screen(&self) {
+        if self.ivars().mode != AppMode::MenuBar || self.ivars().phase.get() != Phase::Idle {
+            return;
+        }
+        self.ivars().error.borrow_mut().take();
+        self.ivars().canceled.set(false);
+        if let Err(err) = ensure_screen_recording_access() {
+            self.fail(format!("{err:#}"));
+            return;
+        }
+        let displays = list_displays();
+        let Some(display) = displays
+            .iter()
+            .copied()
+            .find(|d| d.is_main)
+            .or_else(|| displays.first().copied())
+        else {
+            self.fail("No active display found.".to_string());
+            return;
+        };
+        let selection = full_display_selection(&display);
+        if let Err(err) = self.start_recording(display, selection) {
+            self.fail(format!("{err:#}"));
+        }
+    }
+
+    fn on_stop_recording(&self) {
+        self.stop_session();
+    }
+
+    fn stop_session(&self) {
+        if let Some(session) = self.ivars().session.borrow().as_ref() {
+            session.request_stop();
+        }
+    }
+
+    fn on_open_last(&self, reveal: bool) {
+        let path = self
+            .ivars()
+            .last_summary
+            .borrow()
+            .as_ref()
+            .map(|summary| summary.path.clone());
+        let Some(path) = path else {
+            return;
+        };
+        let mut command = Command::new("/usr/bin/open");
+        if reveal {
+            command.arg("-R");
+        }
+        command.arg(&path);
+        if let Err(err) = command.spawn() {
+            self.fail(format!("Could not open {}: {err}", path.display()));
+        }
+    }
+
+    fn request_quit(&self) {
+        if self.ivars().mode == AppMode::OneShot {
+            if self.ivars().phase.get() == Phase::Recording {
+                self.stop_session();
+            } else {
+                self.ivars().phase.set(Phase::Done);
+            }
+            return;
+        }
+        match self.ivars().phase.get() {
+            Phase::Selecting => {
+                self.cancel_selection();
+                self.ivars().phase.set(Phase::Done);
+            }
+            Phase::Recording => {
+                self.ivars().quit_after_recording.set(true);
+                self.stop_session();
+            }
+            Phase::Idle | Phase::Done => self.ivars().phase.set(Phase::Done),
+        }
+    }
+
+    fn install_menu_bar(&self) -> Result<()> {
+        let mtm = self.ivars().mtm;
+        let target = any_ref(self);
+        let status_bar = NSStatusBar::systemStatusBar();
+        let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
+        let button = status_item
+            .button(mtm)
+            .ok_or_else(|| anyhow!("failed to create menu bar button"))?;
+        button.setImagePosition(NSCellImagePosition::ImageLeading);
 
         if let Err(err) = this.show_hud(display.id) {
             this.fail(format!("{err:#}"));
             return Ok(());
         }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&open_last_item);
+        menu.addItem(&reveal_last_item);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&about_item);
+        menu.addItem(&quit_item);
 
-        // Give focus back to the app the user was recording.
-        NSApplication::sharedApplication(this.ivars().mtm).deactivate();
+        status_item.setMenu(Some(&menu));
+        status_item.setVisible(true);
+        *self.ivars().menu_bar.borrow_mut() = Some(MenuBarUi {
+            status_item,
+            button,
+            idle_image,
+            recording_image,
+            record_region_item,
+            record_screen_item,
+            stop_item,
+            open_last_item,
+            reveal_last_item,
+        });
+        self.update_status_idle();
+        self.refresh_menu();
         Ok(())
     }
 
@@ -388,9 +627,13 @@ impl Controller {
 
     fn tick(&self) {
         match self.ivars().phase.get() {
+            Phase::Idle | Phase::Done => {}
             Phase::Selecting => {
-                if self.ivars().interrupt.load(Ordering::SeqCst) {
+                if self.ivars().mode == AppMode::OneShot
+                    && self.ivars().interrupt.load(Ordering::SeqCst)
+                {
                     self.cancel_selection();
+                    self.remove_monitor();
                 }
             }
             Phase::Recording => {
@@ -407,7 +650,8 @@ impl Controller {
                                 .unwrap_or(false);
                             let stop_now = s.is_stop_requested()
                                 || timed_out
-                                || self.ivars().interrupt.load(Ordering::SeqCst);
+                                || (self.ivars().mode == AppMode::OneShot
+                                    && self.ivars().interrupt.load(Ordering::SeqCst));
                             (elapsed, stop_now, s.capture_error())
                         }
                         None => (Duration::ZERO, true, None),
@@ -429,23 +673,89 @@ impl Controller {
                 if let Some(window) = self.ivars().hud_window.borrow().as_ref() {
                     window.displayIfNeeded();
                 }
+                self.update_status_recording(elapsed);
             }
-            Phase::Done => {}
         }
     }
 
     fn finish_recording(&self) {
         self.close_hud();
-        self.ivars().phase.set(Phase::Done);
+        self.ivars().stop_flag.borrow_mut().take();
+        let session = self.ivars().session.borrow_mut().take();
+        let mut summary = None;
+        let mut failure = None;
+        if let Some(session) = session {
+            match session.finish() {
+                Ok(done) => summary = Some(done),
+                Err(err) => failure = Some(format!("{err:#}")),
+            }
+        }
+        if let Some(err) = failure {
+            self.fail(err);
+            return;
+        }
+        if let Some(summary) = summary {
+            *self.ivars().last_summary.borrow_mut() = Some(summary);
+        }
+        match self.ivars().mode {
+            AppMode::OneShot => self.ivars().phase.set(Phase::Done),
+            AppMode::MenuBar => {
+                let quitting = self.ivars().quit_after_recording.get();
+                self.ivars()
+                    .phase
+                    .set(if quitting { Phase::Done } else { Phase::Idle });
+                self.update_status_idle();
+                self.refresh_menu();
+            }
+        }
     }
 
     fn cleanup(&self) {
-        if let Some(monitor) = self.ivars().monitor.borrow_mut().take() {
-            unsafe { NSEvent::removeMonitor(&monitor) };
-        }
+        self.remove_monitor();
         self.close_overlay_windows();
         self.close_hud();
+        self.abort_session();
+        if let Some(ui) = self.ivars().menu_bar.borrow_mut().take() {
+            NSStatusBar::systemStatusBar().removeStatusItem(&ui.status_item);
+        }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Menu bar helpers
+// ---------------------------------------------------------------------------
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn symbol_image(name: &str, description: &str) -> Option<Retained<NSImage>> {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        Some(&NSString::from_str(description)),
+    )?;
+    image.setTemplate(true);
+    Some(image)
+}
+
+fn menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Sel,
+    target: &AnyObject,
+    key_equivalent: &str,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            Some(action),
+            &NSString::from_str(key_equivalent),
+        )
+    };
+    unsafe { item.setTarget(Some(target)) };
+    item
 }
 
 // ---------------------------------------------------------------------------
@@ -532,10 +842,7 @@ define_class!(
             // which would otherwise drop this window and view while their
             // methods are still on the stack.
             let _window_keep = self.window();
-            let result = Controller::selection_confirmed(&controller, display, cocoa_rect);
-            if let Err(err) = result {
-                eprintln!("breve: {err:#}");
-            }
+            Controller::selection_confirmed(&controller, display, cocoa_rect);
         }
 
         #[unsafe(method(keyDown:))]
@@ -852,10 +1159,10 @@ fn any_ref<T>(obj: &T) -> &AnyObject {
 // Run loop
 // ---------------------------------------------------------------------------
 
-/// Run the interactive selection overlay, then record and show the HUD until
-/// the user stops (HUD click / Esc / Ctrl-C) or `duration` elapses.
+/// Run the one-shot selection overlay (`breve --select`), record, and exit
+/// when the user stops (HUD click / Esc / Ctrl-C) or `duration` elapses.
 ///
-/// Returns `Ok(None)` when the user canceled selection.
+/// Returns `Canceled` when the user canceled selection.
 pub fn run_interactive(
     options: InteractiveOptions,
     interrupt: Arc<AtomicBool>,
@@ -880,8 +1187,8 @@ pub fn run_interactive(
         return Err(err);
     }
 
-    let controller = Controller::new(mtm, options, interrupt);
-    Controller::begin_selection(&controller)?;
+    let controller = Controller::new(mtm, AppMode::OneShot, options, interrupt);
+    controller.begin_selection()?;
 
     loop {
         if controller.phase() == Phase::Done {
@@ -910,22 +1217,60 @@ pub fn run_interactive(
     if controller.was_canceled() {
         return Ok(InteractiveOutcome::Canceled);
     }
-    let Some(session) = controller.take_session() else {
+    let Some(summary) = controller.take_summary() else {
         bail!("recording session disappeared");
-    };
-    let summary = match session.finish() {
-        Ok(summary) => summary,
-        Err(err) => {
-            if !std::io::stderr().is_terminal() {
-                show_alert(mtm, "Recording failed", &format!("{err:#}"));
-            }
-            return Err(err);
-        }
     };
     Ok(InteractiveOutcome::Recorded(summary))
 }
 
+/// Run the resident menu bar app (`breve` / Breve.app) until the user chooses
+/// Quit Breve, presses Ctrl-C, or terminates the process.
+pub fn run_menu_bar(options: InteractiveOptions, interrupt: Arc<AtomicBool>) -> Result<()> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        bail!("the menu bar UI must run on the main thread");
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    app.finishLaunching();
+
+    let controller = Controller::new(mtm, AppMode::MenuBar, options, interrupt);
+    if let Err(err) = controller.install_menu_bar() {
+        controller.cleanup();
+        return Err(err);
+    }
+
+    loop {
+        if controller.phase() == Phase::Done {
+            break;
+        }
+        let interval = if controller.phase() == Phase::Idle {
+            0.25
+        } else {
+            0.05
+        };
+        let until = NSDate::dateWithTimeIntervalSinceNow(interval);
+        if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::Any,
+            Some(&until),
+            unsafe { NSDefaultRunLoopMode },
+            true,
+        ) {
+            app.sendEvent(&event);
+        }
+        controller.tick();
+        if let Some(err) = controller.take_error() {
+            show_alert(mtm, "Breve", &err);
+        }
+    }
+
+    controller.cleanup();
+    Ok(())
+}
+
 fn show_alert(mtm: MainThreadMarker, title: &str, message: &str) {
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(message));

@@ -21,7 +21,7 @@ objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = { version = "0.3", features = ["objc2"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSAttributedString", "NSDictionary", "NSGeometry", "NSObject", "NSString", "NSValue", "NSDate", "NSRunLoop", "NSNotification"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSButton", "NSControl", "NSApplication", "NSWindow", "NSView", "NSResponder", "NSEvent", "NSScreen", "NSColor", "NSFont", "NSStringDrawing", "NSGraphicsContext", "NSGraphics", "NSAttributedString", "NSCursor", "NSAlert", "NSRunningApplication", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSButton", "NSControl", "NSCell", "NSApplication", "NSWindow", "NSView", "NSResponder", "NSEvent", "NSScreen", "NSColor", "NSFont", "NSImage", "NSStringDrawing", "NSGraphicsContext", "NSGraphics", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSAttributedString", "NSCursor", "NSAlert", "NSRunningApplication", "objc2-core-foundation", "objc2-core-graphics"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFBase", "CFArray", "CFString"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGContext", "CGDirectDisplay", "CGWindow", "CGGeometry", "CGColorSpace", "CGImage", "CGError"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "CMTime", "CMFormatDescription", "CMBlockBuffer", "objc2-core-video"] }
