@@ -32,10 +32,10 @@ use objc2_foundation::{
 };
 
 use crate::capture::{list_displays, CaptureSpec};
-use crate::permission::ensure_screen_recording_access;
 use crate::geometry::{
     full_display_selection, selection_from_cocoa_global, DisplayInfo, RectF, Selection,
 };
+use crate::permission::ensure_screen_recording_access;
 use crate::recording::{
     build_capture_spec, resolve_output_path, RecordConfig, RecordingSession, RecordingSummary,
 };
@@ -407,11 +407,7 @@ impl Controller {
     }
 
     /// Called by a [`SelectionView`] when the user finishes a drag/click.
-    fn selection_confirmed(
-        this: &Retained<Self>,
-        display: DisplayInfo,
-        cocoa_rect: Option<RectF>,
-    ) -> Result<()> {
+    fn selection_confirmed(this: &Retained<Self>, display: DisplayInfo, cocoa_rect: Option<RectF>) {
         if this.ivars().phase.get() != Phase::Selecting {
             return;
         }
@@ -540,9 +536,29 @@ impl Controller {
             .ok_or_else(|| anyhow!("failed to create menu bar button"))?;
         button.setImagePosition(NSCellImagePosition::ImageLeading);
 
-        if let Err(err) = this.show_hud(display.id) {
-            this.fail(format!("{err:#}"));
-            return Ok(());
+        let idle_image = symbol_image("record.circle", "Breve");
+        let recording_image = symbol_image("record.circle.fill", "Recording");
+
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Breve"));
+        menu.setAutoenablesItems(false);
+
+        let record_region_item = menu_item(mtm, "Record Region…", sel!(recordRegion:), target, "");
+        let record_screen_item = menu_item(mtm, "Record Screen", sel!(recordScreen:), target, "");
+        let stop_item = menu_item(mtm, "Stop Recording", sel!(stopRecording:), target, "");
+        let open_last_item = menu_item(mtm, "Open Last GIF", sel!(openLastGif:), target, "");
+        let reveal_last_item = menu_item(
+            mtm,
+            "Show Last GIF in Finder",
+            sel!(revealLastGif:),
+            target,
+            "",
+        );
+        let about_item = menu_item(mtm, "About Breve", sel!(aboutBreve:), target, "");
+        let quit_item = menu_item(mtm, "Quit Breve", sel!(quitBreve:), target, "q");
+        quit_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+
+        for item in [&record_region_item, &record_screen_item, &stop_item] {
+            menu.addItem(item);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&open_last_item);
@@ -567,6 +583,82 @@ impl Controller {
         self.update_status_idle();
         self.refresh_menu();
         Ok(())
+    }
+
+    fn refresh_menu(&self) {
+        let menu_bar = self.ivars().menu_bar.borrow();
+        let Some(ui) = menu_bar.as_ref() else {
+            return;
+        };
+        let phase = self.ivars().phase.get();
+        let idle = phase == Phase::Idle;
+        let recording = phase == Phase::Recording;
+        let has_last = self.ivars().last_summary.borrow().is_some();
+        ui.record_region_item.setEnabled(idle);
+        ui.record_screen_item.setEnabled(idle);
+        ui.stop_item.setHidden(!recording);
+        ui.stop_item.setEnabled(recording);
+        ui.open_last_item.setEnabled(has_last);
+        ui.reveal_last_item.setEnabled(has_last);
+    }
+
+    fn update_status_idle(&self) {
+        let menu_bar = self.ivars().menu_bar.borrow();
+        let Some(ui) = menu_bar.as_ref() else {
+            return;
+        };
+        match &ui.idle_image {
+            Some(image) => {
+                ui.button.setImage(Some(image));
+                ui.button.setTitle(&NSString::from_str(""));
+            }
+            None => {
+                ui.button.setImage(None);
+                ui.button.setTitle(&NSString::from_str("Breve"));
+            }
+        }
+        self.ivars().last_status_title.borrow_mut().clear();
+        let tooltip = {
+            let last = self.ivars().last_summary.borrow();
+            match last
+                .as_ref()
+                .and_then(|summary| summary.path.file_name())
+                .and_then(|name| name.to_str())
+            {
+                Some(name) => format!("Breve — last GIF: {name}"),
+                None => "Breve — record screen to GIF".to_string(),
+            }
+        };
+        ui.button.setToolTip(Some(&NSString::from_str(&tooltip)));
+    }
+
+    fn update_status_recording(&self, elapsed: Duration) {
+        let title = format_elapsed(elapsed);
+        {
+            let mut last = self.ivars().last_status_title.borrow_mut();
+            if *last == title {
+                return;
+            }
+            *last = title.clone();
+        }
+        let menu_bar = self.ivars().menu_bar.borrow();
+        let Some(ui) = menu_bar.as_ref() else {
+            return;
+        };
+        match &ui.recording_image {
+            Some(image) => {
+                ui.button.setImage(Some(image));
+                ui.button.setTitle(&NSString::from_str(&title));
+            }
+            None => {
+                ui.button.setImage(None);
+                ui.button
+                    .setTitle(&NSString::from_str(&format!("● {title}")));
+            }
+        }
+        ui.button.setToolTip(Some(&NSString::from_str(
+            "Recording — click Stop Recording to finish",
+        )));
     }
 
     fn show_hud(&self, display_id: u32) -> Result<()> {
@@ -626,6 +718,33 @@ impl Controller {
     }
 
     fn tick(&self) {
+        if self.ivars().phase.get() != Phase::Selecting {
+            self.remove_monitor();
+        }
+
+        if self.ivars().mode == AppMode::MenuBar && self.ivars().interrupt.load(Ordering::SeqCst) {
+            match self.ivars().phase.get() {
+                Phase::Idle => {
+                    self.ivars().phase.set(Phase::Done);
+                    return;
+                }
+                Phase::Selecting => {
+                    self.cancel_selection();
+                    self.ivars().phase.set(Phase::Done);
+                    self.remove_monitor();
+                    return;
+                }
+                Phase::Recording => {
+                    if !self.ivars().quit_after_recording.get() {
+                        self.ivars().quit_after_recording.set(true);
+                        self.stop_session();
+                    }
+                    // Fall through so an already-requested stop finishes now.
+                }
+                Phase::Done => return,
+            }
+        }
+
         match self.ivars().phase.get() {
             Phase::Idle | Phase::Done => {}
             Phase::Selecting => {
@@ -955,9 +1074,15 @@ impl SelectionView {
         CGContext::set_rgb_fill_color(ctx_ref, 0.0, 0.0, 0.0, 0.42);
         let dims = [
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(sx.max(0.0), h)),
-            CGRect::new(CGPoint::new(sel_max_x, 0.0), CGSize::new((w - sel_max_x).max(0.0), h)),
+            CGRect::new(
+                CGPoint::new(sel_max_x, 0.0),
+                CGSize::new((w - sel_max_x).max(0.0), h),
+            ),
             CGRect::new(CGPoint::new(sx, 0.0), CGSize::new(sw, sy.max(0.0))),
-            CGRect::new(CGPoint::new(sx, sel_max_y), CGSize::new(sw, (h - sel_max_y).max(0.0))),
+            CGRect::new(
+                CGPoint::new(sx, sel_max_y),
+                CGSize::new(sw, (h - sel_max_y).max(0.0)),
+            ),
         ];
         for rect in dims {
             if rect.size.width > 0.0 && rect.size.height > 0.0 {
@@ -1092,7 +1217,10 @@ impl HudView {
         CGContext::set_rgb_fill_color(ctx_ref, 0.96, 0.27, 0.27, 1.0);
         CGContext::fill_ellipse_in_rect(
             ctx_ref,
-            CGRect::new(CGPoint::new(14.0, (h - 10.0) / 2.0), CGSize::new(10.0, 10.0)),
+            CGRect::new(
+                CGPoint::new(14.0, (h - 10.0) / 2.0),
+                CGSize::new(10.0, 10.0),
+            ),
         );
 
         // Elapsed time.
@@ -1133,10 +1261,9 @@ impl TextBox {
         let color_obj = any_ref(color);
         let attrs: Retained<NSDictionary<NSAttributedStringKey, AnyObject>> =
             NSDictionary::from_slices(
-                &[
-                    unsafe { NSFontAttributeName },
-                    unsafe { NSForegroundColorAttributeName },
-                ],
+                &[unsafe { NSFontAttributeName }, unsafe {
+                    NSForegroundColorAttributeName
+                }],
                 &[font_obj, color_obj],
             );
         let size = unsafe { ns.sizeWithAttributes(Some(&attrs)) };

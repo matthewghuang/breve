@@ -15,7 +15,7 @@ use breve::geometry::{
 use breve::recording::{
     build_capture_spec, resolve_output_path, RecordConfig, RecordingSession, RecordingSummary,
 };
-use breve::ui::{run_interactive, InteractiveOptions, InteractiveOutcome};
+use breve::ui::{run_interactive, run_menu_bar, InteractiveOptions, InteractiveOutcome};
 
 /// Breve — record a screen or screen region straight to an optimized GIF.
 #[derive(Parser, Debug)]
@@ -183,19 +183,16 @@ fn find_display(display_id: Option<u32>) -> Result<DisplayInfo> {
         bail!("no active displays found");
     }
     match display_id {
-        Some(id) => displays
-            .into_iter()
-            .find(|d| d.id == id)
-            .ok_or_else(|| {
-                anyhow!(
-                    "display {id} not found (available: {})",
-                    list_displays()
-                        .iter()
-                        .map(|d| d.id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }),
+        Some(id) => displays.into_iter().find(|d| d.id == id).ok_or_else(|| {
+            anyhow!(
+                "display {id} not found (available: {})",
+                list_displays()
+                    .iter()
+                    .map(|d| d.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }),
         None => displays
             .into_iter()
             .find(|d| d.is_main)
@@ -345,11 +342,7 @@ fn print_summary(summary: &RecordingSummary) {
     }
 }
 
-fn run_selftest(
-    output: Option<PathBuf>,
-    duration: f64,
-    interrupt: Arc<AtomicBool>,
-) -> Result<()> {
+fn run_selftest(output: Option<PathBuf>, duration: f64, interrupt: Arc<AtomicBool>) -> Result<()> {
     let summary = breve::selftest::run(output, duration, interrupt)?;
     print_summary(&summary);
     println!("Selftest passed.");
